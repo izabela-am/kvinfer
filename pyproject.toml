@@ -1,0 +1,28 @@
+[project]
+name = "kvinfer"
+version = "0.1.0"
+description = "GPT-2 inference engine: KV cache, continuous batching, paged attention, prefix caching"
+authors = [
+    { name = "izabela", email = "izabela.m.alfenas@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.3",
+    "matplotlib>=3.11.2",
+    "torch>=2.16.0",
+    "transformers>=5.27.1",
+    "uvicorn>=0.58.0",
+]
+
+[project.scripts]
+kvinfer-server = "kvinfer.server:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
