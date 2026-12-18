@@ -77,7 +77,7 @@ class ContiguousKVCache:
     def max_seq_tokens(self) -> int:
         return self.max_seq_len
 
-    def admit(self, seq_id: int, tokens: list[int], prefix_len: int = 0) -> int | None:
+    def admit(self, seq_id: int, tokens: list[int], prefix_len: int = 0, scope: str = "") -> int | None:
         """Give the sequence a slot. Returns tokens already cached (always 0), or None if full."""
         if not self._free_slots or len(tokens) > self.max_seq_len:
             return None
@@ -94,7 +94,7 @@ class ContiguousKVCache:
         self._free_slots.append(self._slot.pop(seq_id))
         del self._len[seq_id]
 
-    def register_prefix(self, seq_id: int, prefix_tokens: list[int]) -> None:
+    def register_prefix(self, seq_id: int, prefix_tokens: list[int], scope: str = "") -> None:
         pass
 
     def view(self, seq_ids: list[int], past_lens: list[int], new_lens: list[int]) -> BatchView:
@@ -164,10 +164,16 @@ class BlockAllocator:
 class PrefixEntry:
     tokens: tuple[int, ...]
     blocks: list[int]
+    scope: str = ""
 
 
-def prefix_key(tokens) -> bytes:
-    return hashlib.blake2b(array("I", tokens).tobytes(), digest_size=16).digest()
+def prefix_key(tokens, scope: str = "") -> bytes:
+    """Hash a prefix together with its scope, so equal tokens in different scopes never collide."""
+    owner = scope.encode()
+    h = hashlib.blake2b(len(owner).to_bytes(4, "little"), digest_size=16)
+    h.update(owner)
+    h.update(array("I", tokens).tobytes())
+    return h.digest()
 
 
 class PagedKVCache:
@@ -215,17 +221,20 @@ class PagedKVCache:
     def max_seq_tokens(self) -> int:
         return self.allocator.num_blocks * self.block_size
 
-    def admit(self, seq_id: int, tokens: list[int], prefix_len: int = 0) -> int | None:
+    def admit(self, seq_id: int, tokens: list[int], prefix_len: int = 0, scope: str = "") -> int | None:
         """Create a block table for the sequence, sharing a cached prefix if one matches.
+
+        A prefix matches only when both its tokens and its `scope` are equal, so
+        callers that must not observe each other's prefixes pass different scopes.
 
         Returns how many leading tokens are already cached, or None when there
         is not enough memory to prefill the prompt (the caller should retry later).
         """
         entry, n_cached = None, 0
         if prefix_len > 0:
-            key = prefix_key(tokens[:prefix_len])
+            key = prefix_key(tokens[:prefix_len], scope)
             entry = self.prefixes.get(key)
-            if entry is not None and entry.tokens != tuple(tokens[:prefix_len]):
+            if entry is not None and (entry.scope, entry.tokens) != (scope, tuple(tokens[:prefix_len])):
                 entry = None
             if entry is not None:
                 n_cached = min(prefix_len, len(tokens) - 1)
@@ -273,16 +282,16 @@ class PagedKVCache:
             self.allocator.decref(block)
         del self._len[seq_id]
 
-    def register_prefix(self, seq_id: int, prefix_tokens: list[int]) -> None:
+    def register_prefix(self, seq_id: int, prefix_tokens: list[int], scope: str = "") -> None:
         """Pin the blocks holding this sequence's first len(prefix_tokens) tokens for reuse."""
-        key = prefix_key(prefix_tokens)
+        key = prefix_key(prefix_tokens, scope)
         if key in self.prefixes:
             self.prefixes.move_to_end(key)
             return
         blocks = self.tables[seq_id][: self._blocks_for(len(prefix_tokens))]
         for block in blocks:
             self.allocator.incref(block)
-        self.prefixes[key] = PrefixEntry(tuple(prefix_tokens), list(blocks))
+        self.prefixes[key] = PrefixEntry(tuple(prefix_tokens), list(blocks), scope)
 
     def view(self, seq_ids: list[int], past_lens: list[int], new_lens: list[int]) -> BatchView:
         view = BatchView(self, past_lens, new_lens)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -88,12 +89,20 @@ class EngineWorker(threading.Thread):
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
     system_prompt: str | None = Field(None, max_length=MAX_PROMPT_CHARS)
+    cache_scope: str | None = Field(None, min_length=1, max_length=256)
     max_new_tokens: int = Field(64, ge=1, le=1024)
     stream: bool = True
 
 
 def _sse(payload) -> str:
     return f"data: {payload if isinstance(payload, str) else json.dumps(payload)}\n\n"
+
+
+def _is_loopback(request: Request) -> bool:
+    try:
+        return ipaddress.ip_address(request.client.host).is_loopback
+    except (AttributeError, ValueError):
+        return False
 
 
 def _summary(seq: Sequence) -> dict:
@@ -152,7 +161,9 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/stats")
-    async def stats():
+    async def stats(request: Request):
+        if not _is_loopback(request):
+            raise HTTPException(status_code=403, detail="/stats is only served to loopback clients")
         engine: Engine = state["engine"]
         snapshot = lambda: {
             "running": len(engine.running),
@@ -200,7 +211,12 @@ def create_app(
         try:
             system_ids, prompt_ids = await loop.run_in_executor(state["tokenize"], encode)
             submit = lambda: engine.submit(
-                prompt_ids, req.max_new_tokens, prefix_len=len(system_ids), on_token=on_token, on_finish=on_finish
+                prompt_ids,
+                req.max_new_tokens,
+                prefix_len=len(system_ids) if req.cache_scope else 0,
+                prefix_scope=req.cache_scope or "",
+                on_token=on_token,
+                on_finish=on_finish,
             )
             seq: Sequence = await asyncio.wrap_future(worker.call(submit))
         except BaseException as exc:

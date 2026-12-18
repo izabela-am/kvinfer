@@ -32,6 +32,7 @@ class Sequence:
     prompt_len: int
     max_new_tokens: int
     prefix_len: int = 0
+    prefix_scope: str = ""
     on_token: Callable[[Sequence, int], None] | None = None
     on_finish: Callable[[Sequence], None] | None = None
 
@@ -88,6 +89,7 @@ class Engine:
         prefix_len: int = 0,
         on_token: Callable[[Sequence, int], None] | None = None,
         on_finish: Callable[[Sequence], None] | None = None,
+        prefix_scope: str = "",
     ) -> Sequence:
         n_ctx = self.model.cfg.n_positions
         if not prompt:
@@ -107,6 +109,7 @@ class Engine:
             prompt_len=len(prompt),
             max_new_tokens=max_new_tokens,
             prefix_len=min(prefix_len, len(prompt)),
+            prefix_scope=prefix_scope,
             on_token=on_token,
             on_finish=on_finish,
         )
@@ -156,7 +159,7 @@ class Engine:
         for seq, n, token in zip(seqs, new_lens, next_tokens):
             seq.cached_len += n
             if seq.prefix_len and not seq.prefix_registered and seq.cached_len >= seq.prefix_len:
-                self.kv.register_prefix(seq.id, seq.tokens[: seq.prefix_len])
+                self.kv.register_prefix(seq.id, seq.tokens[: seq.prefix_len], seq.prefix_scope)
                 seq.prefix_registered = True
             if seq.cached_len < len(seq.tokens):
                 continue
@@ -175,7 +178,7 @@ class Engine:
         """First come, first served, while there is a batch slot and KV memory."""
         while self.waiting and len(self.running) < self.max_batch:
             seq = self.waiting[0]
-            cached = self.kv.admit(seq.id, seq.tokens, seq.prefix_len)
+            cached = self.kv.admit(seq.id, seq.tokens, seq.prefix_len, seq.prefix_scope)
             if cached is None:
                 break
             self.waiting.popleft()

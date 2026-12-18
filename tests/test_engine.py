@@ -183,6 +183,20 @@ def test_prefix_cache_shares_blocks_and_matches(tiny, n_prefix):
     assert kv.allocator.num_blocks - kv.allocator.num_free == pinned
 
 
+def test_prefix_cache_is_partitioned_by_scope(tiny):
+    prefix, reqs = shared_prefix_requests(12)
+    kv = PagedKVCache(tiny.cfg, num_blocks=64, block_size=4)
+    engine = Engine(tiny, kv)
+    hits = []
+    for scope in ("a", "b", "a", "", ""):
+        seq = engine.submit(reqs[0], 6, prefix_len=12, prefix_scope=scope)
+        engine.run()
+        assert seq.output == generate_no_cache(tiny, reqs[0], 6)
+        hits.append(seq.prefix_hit_tokens)
+    assert hits == [0, 0, 12, 0, 12]
+    assert sorted(e.scope for e in kv.prefixes.values()) == ["", "a", "b"]
+
+
 def test_prefix_equal_to_whole_prompt(tiny):
     prefix, _ = shared_prefix_requests()
     kv = PagedKVCache(tiny.cfg, num_blocks=64, block_size=4)

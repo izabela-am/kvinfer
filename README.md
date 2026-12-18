@@ -101,11 +101,19 @@ size the workload needs.
 
 ### Prefix caching
 
-A request can mark its first `prefix_len` tokens as shareable; the server does
-this for `system_prompt`. Once those tokens are cached, the engine registers
-`blake2b(prefix tokens) -> block list`, and the cache takes its own reference
-on each block. A later request with the same prefix starts with those blocks in
-its table and skips their prefill.
+A request can mark its first `prefix_len` tokens as shareable and name a
+`prefix_scope` to share them within. Once those tokens are cached, the engine
+registers `blake2b(scope, prefix tokens) -> block list`, and the cache takes
+its own reference on each block. A later request with the same prefix and the
+same scope starts with those blocks in its table and skips their prefill.
+
+The scope keeps clients from observing each other. A cache hit shows up in a
+response's `cached_prompt_tokens` and in its time to first token, so a cache
+shared by everyone would let one client test whether another had sent a given
+system prompt. The server therefore caches a `system_prompt` only for requests
+that carry a `cache_scope`, and it shares the entry only among requests with
+that same value. Clients that must not see each other's prefixes need scopes
+the others cannot guess.
 
 Reference counts make the sharing safe. Before a sequence writes into a block
 with `refcount > 1`, `reserve` copies the block to a fresh one. Only the partly
@@ -190,8 +198,10 @@ small because GPT-2 prefills 339 tokens in a single cheap forward pass.
 ## Server
 
 ```
-POST /generate   {"prompt": str, "system_prompt": str?, "max_new_tokens": int = 64, "stream": bool = true}
+POST /generate   {"prompt": str, "system_prompt": str?, "cache_scope": str?,
+                  "max_new_tokens": int = 64, "stream": bool = true}
 GET  /stats      running and waiting counts, block usage, prefix hits, copy-on-write copies
+                 (loopback clients only; others get 403)
 GET  /health
 ```
 

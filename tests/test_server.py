@@ -23,7 +23,7 @@ def served():
     except OSError:
         pytest.skip("gpt2 weights not available offline")
     app = create_app(model, tok, num_blocks=256, block_size=16, max_batch=4, prefill_chunk=8)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         yield client, model, tok
 
 
@@ -39,7 +39,7 @@ class CharTokenizer:
 def stalled(tiny):
     """A tiny-model server whose engine never steps, so every request stays queued."""
     app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, max_batch=2, max_queue=2, max_per_client=3)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         engine, worker = app.state.engine, app.state.worker
         worker.call(lambda: setattr(engine, "step", lambda: time.sleep(0.005))).result(timeout=5)
         yield client, engine, worker
@@ -90,13 +90,36 @@ def test_non_streaming_and_concurrent_requests(served):
 def test_system_prompt_is_prefix_cached(served):
     client, _, tok = served
     system = "You are a helpful assistant that answers questions about distributed systems. " * 3
-    body = {"system_prompt": system, "max_new_tokens": 4, "stream": False}
+    body = {"system_prompt": system, "cache_scope": "tenant-a", "max_new_tokens": 4, "stream": False}
     first = client.post("/generate", json={**body, "prompt": "What is Raft?"}).json()
     second = client.post("/generate", json={**body, "prompt": "What is Paxos?"}).json()
     assert first["usage"]["cached_prompt_tokens"] == 0
     assert second["usage"]["cached_prompt_tokens"] == len(tok(system)["input_ids"])
     stats = client.get("/stats").json()
     assert stats["kv"]["prefix_hits"] >= 1 and stats["running"] == 0
+
+
+def test_prefix_cache_is_not_shared_across_scopes(served):
+    client, _, _ = served
+    system = "You are a terse assistant that answers questions about operating systems. " * 3
+    body = {"system_prompt": system, "prompt": "What is a page table?", "max_new_tokens": 4, "stream": False}
+    cached = lambda extra: client.post("/generate", json={**body, **extra}).json()["usage"]["cached_prompt_tokens"]
+    before = client.get("/stats").json()["kv"]
+    assert cached({"cache_scope": "tenant-a"}) == 0
+    assert cached({"cache_scope": "tenant-b"}) == 0
+    assert cached({}) == 0
+    assert cached({}) == 0
+    assert cached({"cache_scope": "tenant-a"}) > 0
+    after = client.get("/stats").json()["kv"]
+    assert after["prefix_hits"] - before["prefix_hits"] == 1
+    assert after["prefix_misses"] - before["prefix_misses"] == 2
+
+
+def test_stats_is_loopback_only(tiny):
+    app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4)
+    with TestClient(app, client=("203.0.113.7", 50000)) as remote:
+        assert remote.get("/stats").status_code == 403
+        assert remote.get("/health").status_code == 200
 
 
 def test_rejects_oversized_prompt(served):
@@ -151,7 +174,7 @@ def test_full_queue_returns_429(stalled):
 
 def test_per_client_cap_returns_429(tiny):
     app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, max_queue=8, max_per_client=2)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         engine, worker = app.state.engine, app.state.worker
         worker.call(lambda: setattr(engine, "step", lambda: time.sleep(0.005))).result(timeout=5)
         body = {"prompt": "hello", "stream": False}
