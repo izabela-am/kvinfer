@@ -229,8 +229,16 @@ Admission is bounded too. The server answers 429 with `Retry-After` once 64
 requests are waiting for a batch slot (`--max-queue`), or when one client
 address already has 8 unfinished requests (`--max-per-client`).
 
+The server has no authentication, so it binds to loopback by default and
+answers only requests whose `Host` header is `localhost`, `127.0.0.1`, `[::1]`,
+or the `--host` address. Any other name gets 400, which stops a web page from
+reaching the server through DNS rebinding. To serve other machines, pass
+`--host 0.0.0.0` and one `--allowed-host NAME` for each name or address
+clients use, and put the server behind something that authenticates them.
+
 The server accepts `--device`, `--num-blocks`, `--block-size`, `--max-batch`,
-`--prefill-chunk`, `--max-queue`, `--max-per-client`, `--host`, and `--port`.
+`--prefill-chunk`, `--max-queue`, `--max-per-client`, `--host`, `--port`, and
+`--allowed-host`.
 
 ## Limits
 

@@ -23,7 +23,7 @@ def served():
     except OSError:
         pytest.skip("gpt2 weights not available offline")
     app = create_app(model, tok, num_blocks=256, block_size=16, max_batch=4, prefill_chunk=8)
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         yield client, model, tok
 
 
@@ -39,7 +39,7 @@ class CharTokenizer:
 def stalled(tiny):
     """A tiny-model server whose engine never steps, so every request stays queued."""
     app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, max_batch=2, max_queue=2, max_per_client=3)
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         engine, worker = app.state.engine, app.state.worker
         worker.call(lambda: setattr(engine, "step", lambda: time.sleep(0.005))).result(timeout=5)
         yield client, engine, worker
@@ -117,7 +117,7 @@ def test_prefix_cache_is_not_shared_across_scopes(served):
 
 def test_stats_is_loopback_only(tiny):
     app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4)
-    with TestClient(app, client=("203.0.113.7", 50000)) as remote:
+    with TestClient(app, base_url="http://localhost", client=("203.0.113.7", 50000)) as remote:
         assert remote.get("/stats").status_code == 403
         assert remote.get("/health").status_code == 200
 
@@ -174,7 +174,7 @@ def test_full_queue_returns_429(stalled):
 
 def test_per_client_cap_returns_429(tiny):
     app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, max_queue=8, max_per_client=2)
-    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
         engine, worker = app.state.engine, app.state.worker
         worker.call(lambda: setattr(engine, "step", lambda: time.sleep(0.005))).result(timeout=5)
         body = {"prompt": "hello", "stream": False}
@@ -216,3 +216,15 @@ def test_non_streaming_disconnect_cancels_the_sequence(stalled):
     asyncio.run(asyncio.wait_for(client.app(scope, receive, send), timeout=5))
     assert sent[0]["status"] == 499
     wait_for(lambda: worker.call(lambda: not engine.has_work).result(timeout=5))
+
+
+def test_rejects_unknown_host_header(tiny):
+    app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, allowed_hosts=("localhost", "kv.internal"))
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+        body = {"prompt": "hello", "max_new_tokens": 2, "stream": False}
+        for host in ("attacker.example", "attacker.example:8000", "127.0.0.1"):
+            assert client.get("/stats", headers={"host": host}).status_code == 400
+            assert client.post("/generate", json=body, headers={"host": host}).status_code == 400
+        for host in ("localhost:8000", "kv.internal"):
+            assert client.get("/health", headers={"host": host}).status_code == 200
+            assert client.post("/generate", json=body, headers={"host": host}).status_code == 200

@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .engine import Engine, QueueFull, Sequence
 from .kv_cache import PagedKVCache
@@ -32,6 +33,7 @@ log = logging.getLogger("kvinfer")
 MAX_PROMPT_CHARS = 32_768
 MAX_BODY_BYTES = 512 * 1024
 DISCONNECT_POLL_S = 0.25
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 
 
 class EngineWorker(threading.Thread):
@@ -129,8 +131,11 @@ def create_app(
     prefill_chunk: int | None = 128,
     max_queue: int | None = 64,
     max_per_client: int | None = 8,
+    allowed_hosts: tuple[str, ...] = LOOPBACK_HOSTS,
 ) -> FastAPI:
     """
+    allowed_hosts:  Host header values the server answers; others get 400. This
+                    stops a web page from reaching a loopback server by DNS rebinding.
     max_queue:      most requests waiting for a batch slot; further ones get 429.
     max_per_client: most unfinished requests per client address; further ones get 429.
     """
@@ -155,6 +160,7 @@ def create_app(
         state["worker"].stop()
 
     app = FastAPI(title="kvinfer", lifespan=lifespan, max_body_size=MAX_BODY_BYTES)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts), www_redirect=False)
 
     @app.get("/health")
     async def health():
@@ -275,6 +281,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Serve GPT-2 with continuous batching and a paged KV cache.")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="extra Host header value to accept, e.g. the name clients use for a non-loopback --host; repeatable",
+    )
     p.add_argument("--device", default=env("KVINFER_DEVICE"), help="cuda | mps | cpu (default: best available)")
     p.add_argument("--num-blocks", type=int, default=1024, help="KV pool size in blocks")
     p.add_argument("--block-size", type=int, default=16, help="tokens per KV block")
@@ -284,6 +297,7 @@ def main() -> None:
     p.add_argument("--max-per-client", type=int, default=8, help="unfinished requests per client address; 0 = unbounded")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO)
+    bound = [] if a.host in ("0.0.0.0", "::") else [f"[{a.host}]" if ":" in a.host else a.host]
     app = create_app(
         device=a.device,
         num_blocks=a.num_blocks,
@@ -292,6 +306,7 @@ def main() -> None:
         prefill_chunk=a.prefill_chunk or None,
         max_queue=a.max_queue or None,
         max_per_client=a.max_per_client or None,
+        allowed_hosts=tuple(dict.fromkeys([*LOOPBACK_HOSTS, *bound, *a.allowed_host])),
     )
     uvicorn.run(app, host=a.host, port=a.port)
 
