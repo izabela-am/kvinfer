@@ -48,7 +48,7 @@ class Block(nn.Module):
         super().__init__()
         self.n_head = cfg.n_head
         self.ln_1 = nn.LayerNorm(cfg.n_embd)
-        self.c_attn = nn.Linear(cfg.n_embd, 3 * cfg.n_embd)  # produces Q, K, V
+        self.c_attn = nn.Linear(cfg.n_embd, 3 * cfg.n_embd)
         self.c_proj = nn.Linear(cfg.n_embd, cfg.n_embd)
         self.ln_2 = nn.LayerNorm(cfg.n_embd)
         self.c_fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd)
@@ -57,18 +57,17 @@ class Block(nn.Module):
     def attend(self, x: torch.Tensor, mask: torch.Tensor, kv: BatchView | None, layer: int):
         B, T, C = x.shape
         q, k, v = self.c_attn(x).split(C, dim=2)
-        # (B, T, C) -> (B, H, T, D)
         q, k, v = (t.view(B, T, self.n_head, -1).transpose(1, 2) for t in (q, k, v))
 
         keys, values = k, v
         if kv is not None:
-            past = kv.read(layer)  # (B, H, P, D) each, or None when P == 0
-            kv.write(layer, k, v)  # new tokens' K/V go to the cache
+            past = kv.read(layer)
+            kv.write(layer, k, v)
             if past is not None:
                 keys = torch.cat([past[0], k], dim=2)
                 values = torch.cat([past[1], v], dim=2)
 
-        att = (q @ keys.transpose(-1, -2)) / math.sqrt(q.shape[-1])  # (B, H, T, P+T)
+        att = (q @ keys.transpose(-1, -2)) / math.sqrt(q.shape[-1])
         att = att.masked_fill(~mask, float("-inf")).softmax(dim=-1)
         y = (att @ values).transpose(1, 2).reshape(B, T, C)
         return self.c_proj(y)
@@ -106,10 +105,9 @@ class GPT2(nn.Module):
         own = {}
         for key, w in sd.items():
             if not key.startswith("transformer.") or key.endswith((".attn.bias", ".attn.masked_bias")):
-                continue  # lm_head is tied to wte; attn.bias is HF's causal-mask buffer
+                continue
             name = key.removeprefix("transformer.")
             name = name.replace(".attn.c_", ".c_").replace(".mlp.c_fc", ".c_fc").replace(".mlp.c_proj", ".mlp_proj")
-            # HF GPT-2 uses Conv1D, which stores weights as (in, out); nn.Linear wants (out, in).
             if name.endswith(("c_attn.weight", "c_proj.weight", "c_fc.weight", "mlp_proj.weight")):
                 w = w.t()
             own[name] = w
@@ -129,20 +127,18 @@ class GPT2(nn.Module):
         B, T = input_ids.shape
         dev = input_ids.device
         steps = torch.arange(T, device=dev)
-        causal = steps[None, :] <= steps[:, None]  # (T, T): query i sees new token j <= i
+        causal = steps[None, :] <= steps[:, None]
 
         if kv is None:
             pos = steps.expand(B, T)
             mask = causal[None, None]
         else:
-            # Each sequence continues from its own length, so positions differ per row.
             pos = (kv.past_lens[:, None] + steps).clamp(max=self.cfg.n_positions - 1)
             mask = causal.expand(B, T, T)
             if kv.P > 0:
-                # Past slot j is real for sequence b only if j < past_lens[b].
                 past_ok = torch.arange(kv.P, device=dev)[None, :] < kv.past_lens[:, None]
                 mask = torch.cat([past_ok[:, None, :].expand(B, T, kv.P), mask], dim=2)
-            mask = mask[:, None]  # broadcast over heads
+            mask = mask[:, None]
 
         x = self.wte(input_ids) + self.wpe(pos)
         for i, block in enumerate(self.h):

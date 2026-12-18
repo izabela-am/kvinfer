@@ -66,7 +66,7 @@ def generate_static_batch(
 
     outputs: list[list[int]] = [[] for _ in range(B)]
     done = [n <= 0 for n in limits]
-    lens = [0] * B  # tokens cached per sequence
+    lens = [0] * B
     width = max(len(p) for p in prompts)
     step_input = [p + [eos] * (width - len(p)) for p in prompts]
     new_lens = [len(p) for p in prompts]
@@ -77,8 +77,6 @@ def generate_static_batch(
         next_tokens = logits.argmax(-1).tolist()
         for b, token in enumerate(next_tokens):
             if done[b]:
-                # Dead weight: the row is still computed, but its length is frozen,
-                # so next step it rewrites the same cache slot and its output is dropped.
                 continue
             lens[b] += new_lens[b]
             outputs[b].append(token)

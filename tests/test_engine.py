@@ -45,9 +45,9 @@ def test_finished_sequences_free_their_slot_immediately(tiny, prompts):
     short = engine.submit(prompts[0], 1)
     long = engine.submit(prompts[1], 10)
     queued = engine.submit(prompts[2], 5)
-    engine.step()  # prefill both; `short` emits its only token and leaves
+    engine.step()
     assert short.finished and not long.finished
-    engine.step()  # `queued` takes the freed slot while `long` is mid-decode
+    engine.step()
     assert queued in engine.running and long in engine.running
 
 
@@ -77,7 +77,7 @@ def test_paged_blocks_are_not_contiguous(tiny, prompts):
 
 def test_preemption_recomputes_and_still_matches(tiny, prompts):
     """A pool too small for everyone forces preemption; outputs must not change."""
-    kv = PagedKVCache(tiny.cfg, num_blocks=16, block_size=4)  # 64 tokens for ~150 needed
+    kv = PagedKVCache(tiny.cfg, num_blocks=16, block_size=4)
     engine = Engine(tiny, kv, max_batch=6)
     seqs = [engine.submit(p, n) for p, n in zip(prompts, LIMITS)]
     engine.run()
@@ -106,9 +106,9 @@ def test_submit_rejects_impossible_requests(tiny):
     with pytest.raises(ValueError):
         engine.submit([], 5)
     with pytest.raises(ValueError):
-        engine.submit([1] * 200, 5)  # longer than the model context
+        engine.submit([1] * 200, 5)
     with pytest.raises(ValueError):
-        engine.submit([1] * 10, 20)  # 29 cached tokens > 16 token pool
+        engine.submit([1] * 10, 20)
 
 
 def test_stops_on_eos(tiny, prompts):
@@ -122,9 +122,6 @@ def test_stops_on_eos(tiny, prompts):
     assert seq.output == out[: stop + 1] and seq.finish_reason == "eos"
 
 
-# -- allocator ---------------------------------------------------------------
-
-
 def test_allocator_refcounts():
     alloc = BlockAllocator(2)
     a, b = alloc.alloc(), alloc.alloc()
@@ -132,15 +129,12 @@ def test_allocator_refcounts():
         alloc.alloc()
     alloc.incref(a)
     alloc.decref(a)
-    assert alloc.num_free == 0  # still referenced once
+    assert alloc.num_free == 0
     alloc.decref(a)
     assert alloc.num_free == 1 and alloc.alloc() == a
     alloc.decref(b)
     with pytest.raises(AssertionError):
         alloc.decref(b)
-
-
-# -- prefix caching ----------------------------------------------------------
 
 
 def shared_prefix_requests(n_prefix=10):
@@ -150,7 +144,7 @@ def shared_prefix_requests(n_prefix=10):
     return prefix, [prefix + t for t in tails]
 
 
-@pytest.mark.parametrize("n_prefix", [10, 12])  # mid-block (copy-on-write) and block-aligned
+@pytest.mark.parametrize("n_prefix", [10, 12])
 def test_prefix_cache_shares_blocks_and_matches(tiny, n_prefix):
     prefix, reqs = shared_prefix_requests(n_prefix)
     kv = PagedKVCache(tiny.cfg, num_blocks=64, block_size=4)
@@ -160,7 +154,7 @@ def test_prefix_cache_shares_blocks_and_matches(tiny, n_prefix):
     engine.run()
     assert first.prefix_hit_tokens == 0 and len(kv.prefixes) == 1
     pinned = kv.allocator.num_blocks - kv.allocator.num_free
-    assert pinned == -(-n_prefix // 4)  # only the prefix blocks outlive the request
+    assert pinned == -(-n_prefix // 4)
 
     rest = [engine.submit(r, 12, prefix_len=n_prefix) for r in reqs[1:]]
     engine.step()
@@ -168,12 +162,11 @@ def test_prefix_cache_shares_blocks_and_matches(tiny, n_prefix):
     full = n_prefix // 4
     for seq in rest:
         assert seq.prefix_hit_tokens == n_prefix
-        assert kv.tables[seq.id][:full] == entry.blocks[:full]  # same physical blocks
+        assert kv.tables[seq.id][:full] == entry.blocks[:full]
     engine.run()
 
     assert [s.output for s in [first, *rest]] == [generate_no_cache(tiny, r, 12) for r in reqs]
     assert kv.counters["prefix_hits"] == 2 and kv.counters["prefix_misses"] == 1
-    # A shared, partly filled tail block is copied before the first write; aligned prefixes never copy.
     assert (kv.counters["cow_copies"] > 0) == (n_prefix % 4 != 0)
     assert kv.allocator.num_blocks - kv.allocator.num_free == pinned
 
@@ -188,7 +181,7 @@ def test_prefix_equal_to_whole_prompt(tiny):
         engine.run()
         outs.append(seq.output)
     assert outs[0] == outs[1] == generate_no_cache(tiny, prefix, 8)
-    assert seq.prefix_hit_tokens == len(prefix) - 1  # last token is recomputed for its logits
+    assert seq.prefix_hit_tokens == len(prefix) - 1
 
 
 def test_prefix_entries_evicted_lru_under_pressure(tiny):
@@ -196,7 +189,7 @@ def test_prefix_entries_evicted_lru_under_pressure(tiny):
     engine = Engine(tiny, kv)
     g = torch.Generator().manual_seed(4)
     used = []
-    for _ in range(4):  # each distinct 8-token prefix pins 2 blocks; the pool holds 8
+    for _ in range(4):
         prompt = torch.randint(0, 100, (10,), generator=g).tolist()
         seq = engine.submit(prompt, 6, prefix_len=8)
         engine.run()
@@ -205,4 +198,4 @@ def test_prefix_entries_evicted_lru_under_pressure(tiny):
     assert kv.counters["prefix_evictions"] > 0
     newest = engine.submit(used[-1], 2, prefix_len=8)
     engine.run()
-    assert newest.prefix_hit_tokens == 8  # most recent prefix survived
+    assert newest.prefix_hit_tokens == 8

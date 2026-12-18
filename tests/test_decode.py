@@ -12,7 +12,7 @@ def test_cached_decode_matches_no_cache(tiny, prompts):
 
 
 def test_static_batch_matches_single(tiny, prompts):
-    limits = [20, 3, 11, 1, 7, 15]  # early finishers must not disturb the rest
+    limits = [20, 3, 11, 1, 7, 15]
     expected = [generate_no_cache(tiny, p, n) for p, n in zip(prompts, limits)]
     assert generate_static_batch(tiny, prompts, limits) == expected
 

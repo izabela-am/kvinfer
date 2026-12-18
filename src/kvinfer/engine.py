@@ -24,18 +24,18 @@ from .model import GPT2
 @dataclass(eq=False)
 class Sequence:
     id: int
-    tokens: list[int]  # prompt followed by everything generated so far
+    tokens: list[int]
     prompt_len: int
     max_new_tokens: int
-    prefix_len: int = 0  # leading tokens worth sharing across requests (e.g. a system prompt)
+    prefix_len: int = 0
     on_token: Callable[[Sequence, int], None] | None = None
     on_finish: Callable[[Sequence], None] | None = None
 
-    cached_len: int = 0  # tokens whose K/V are in the cache
+    cached_len: int = 0
     prefix_registered: bool = False
     prefix_hit_tokens: int = 0
     preemptions: int = 0
-    finish_reason: str | None = None  # "length" | "eos" | "cancelled"
+    finish_reason: str | None = None
     t_submit: float = field(default_factory=time.perf_counter)
     t_first_token: float | None = None
     t_finish: float | None = None
@@ -63,11 +63,10 @@ class Engine:
         self.max_batch = max_batch
         self.prefill_chunk = prefill_chunk
         self.waiting: deque[Sequence] = deque()
-        self.running: list[Sequence] = []  # oldest admission first
+        self.running: list[Sequence] = []
         self._next_id = 0
         self.steps = 0
 
-    # -- request lifecycle ---------------------------------------------------
     def submit(
         self,
         prompt: list[int],
@@ -84,7 +83,6 @@ class Engine:
         max_new_tokens = min(max_new_tokens, n_ctx - len(prompt))
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be at least 1")
-        # The final generated token is never fed back, so it needs no cache slot.
         if len(prompt) + max_new_tokens - 1 > self.kv.max_seq_tokens:
             raise ValueError("request can never fit in the KV cache")
         seq = Sequence(
@@ -118,7 +116,6 @@ class Engine:
         while self.has_work:
             self.step()
 
-    # -- one iteration -------------------------------------------------------
     def step(self) -> list[tuple[Sequence, int]]:
         """Admit, run one forward pass, emit one token per caught-up sequence."""
         self._admit()
@@ -135,7 +132,7 @@ class Engine:
         ]
         view = self.kv.view([s.id for s in seqs], [s.cached_len for s in seqs], new_lens)
         logits = self.model.next_token_logits(torch.tensor(input_ids, device=self.model.device), view)
-        next_tokens = logits.argmax(-1).tolist()  # greedy; also forces the device to finish
+        next_tokens = logits.argmax(-1).tolist()
         now = time.perf_counter()
         self.steps += 1
 
@@ -146,7 +143,7 @@ class Engine:
                 self.kv.register_prefix(seq.id, seq.tokens[: seq.prefix_len])
                 seq.prefix_registered = True
             if seq.cached_len < len(seq.tokens):
-                continue  # still prefilling; this pass's prediction is mid-prompt
+                continue
             seq.tokens.append(token)
             seq.t_first_token = seq.t_first_token or now
             emitted.append((seq, token))
@@ -164,7 +161,7 @@ class Engine:
             seq = self.waiting[0]
             cached = self.kv.admit(seq.id, seq.tokens, seq.prefix_len)
             if cached is None:
-                break  # head of line does not fit yet; keep arrival order
+                break
             self.waiting.popleft()
             seq.cached_len = cached
             seq.prefix_hit_tokens = max(seq.prefix_hit_tokens, cached)
@@ -181,7 +178,7 @@ class Engine:
         i = 0
         while i < len(self.running):
             seq = self.running[i]
-            n = len(seq.tokens) - seq.cached_len  # 1 in decode, the remaining prompt in prefill
+            n = len(seq.tokens) - seq.cached_len
             if self.prefill_chunk:
                 n = min(n, self.prefill_chunk)
             try:
@@ -191,7 +188,7 @@ class Engine:
                 self._preempt(victim)
                 if victim is seq:
                     break
-                continue  # retry this sequence with the freed memory
+                continue
             batch.append((seq, n))
             i += 1
         return batch

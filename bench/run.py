@@ -79,12 +79,8 @@ def poisson_arrivals(n, rate, seed=0):
 def make_kv(model, backend, batch, workload):
     longest = max(len(p) + n for p, n in workload)
     if backend == "contiguous":
-        # Best case for static allocation: rows sized to this workload's longest request.
         return ContiguousKVCache(model.cfg, batch, longest, device=model.device)
     return PagedKVCache(model.cfg, batch * (-(-longest // BLOCK_SIZE) + 1), BLOCK_SIZE, device=model.device)
-
-
-# -- drivers: each returns per-request (ttft, latency) and total wall time ----
 
 
 def drive_static(model, workload, arrivals, batch):
@@ -140,16 +136,13 @@ def run_system(model, system, workload, arrivals, batch, sample=None):
     return drive_engine(engine, workload, arrivals, sample)
 
 
-# -- benchmarks ---------------------------------------------------------------
-
-
 def bench_cache(model, tok, quick):
     """Per-token latency as the sequence grows, with and without the KV cache."""
     n = 60 if quick else 400
     prompt = tok(PROMPTS[0])["input_ids"]
     out = {"prompt_tokens": len(prompt)}
     for name, fn in (("no_cache", generate_no_cache), ("kv_cache", generate_cached)):
-        fn(model, prompt, 4)  # warm up
+        fn(model, prompt, 4)
         stamps = []
         t0 = time.perf_counter()
         fn(model, prompt, n, lambda _b, _t: stamps.append(time.perf_counter()))
@@ -170,7 +163,7 @@ def bench_throughput(model, tok, quick):
     total = sum(n for _, n in workload)
     out = {"requests": len(workload), "total_tokens": total, "batch_sizes": batches, "systems": {}}
     zero = [0.0] * len(workload)
-    run_system(model, "paged", workload[:4], zero[:4], 4)  # warm up
+    run_system(model, "paged", workload[:4], zero[:4], 4)
     for system in ("static", "continuous", "paged"):
         rates = []
         for batch in batches:
@@ -215,7 +208,7 @@ def bench_prefix(model, tok, quick):
             seq = engine.submit(prompt, 8, prefix_len=len(system_ids) if use_prefix else 0)
             engine.run()
             ttfts.append((seq.t_first_token - seq.t_submit) * 1000)
-        warm = ttfts[1:]  # the first request also pays one-off device warm-up
+        warm = ttfts[1:]
         out[name] = {"first_ms": ttfts[0], "ttft_p50_ms": statistics.median(warm), "ttft_p95_ms": pct(warm, 0.95),
                      "stats": kv.stats()}
         print(f"  {name:16s} ttft p50 {out[name]['ttft_p50_ms']:6.1f} ms  (first request {ttfts[0]:.1f} ms)")

@@ -53,7 +53,7 @@ def test_non_streaming_and_concurrent_requests(served):
         assert r.status_code == 200
         return r.json()["text"]
 
-    with ThreadPoolExecutor(len(prompts)) as pool:  # 6 clients, 4 batch slots
+    with ThreadPoolExecutor(len(prompts)) as pool:
         texts = list(pool.map(call, prompts))
     assert texts == [tok.decode(generate_no_cache(model, tok(p)["input_ids"], 10)) for p in prompts]
 

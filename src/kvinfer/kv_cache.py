@@ -41,7 +41,6 @@ class BatchView:
         self.P = max(past_lens)
         self.past_lens = torch.tensor(past_lens, device=dev)
         self.new_lens = torch.tensor(new_lens, device=dev)
-        # Flat list of the real (non-padding) new tokens: batch row and column.
         rows = [b for b, n in enumerate(new_lens) for _ in range(n)]
         cols = [i for n in new_lens for i in range(n)]
         self.src_row = torch.tensor(rows, device=dev)
@@ -54,11 +53,6 @@ class BatchView:
     def write(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> None:
         """Store K, V (B, H, T, D) of the new tokens; padding columns are dropped."""
         self.cache._write(layer, self, k[self.src_row, :, self.src_col], v[self.src_row, :, self.src_col])
-
-
-# --------------------------------------------------------------------------
-# Static allocation
-# --------------------------------------------------------------------------
 
 
 class ContiguousKVCache:
@@ -79,7 +73,6 @@ class ContiguousKVCache:
         self._slot: dict[int, int] = {}
         self._len: dict[int, int] = {}
 
-    # -- lifecycle -----------------------------------------------------------
     @property
     def max_seq_tokens(self) -> int:
         return self.max_seq_len
@@ -102,14 +95,12 @@ class ContiguousKVCache:
         del self._len[seq_id]
 
     def register_prefix(self, seq_id: int, prefix_tokens: list[int]) -> None:
-        pass  # rows are private; nothing to share
+        pass
 
-    # -- model-facing ---------------------------------------------------------
     def view(self, seq_ids: list[int], past_lens: list[int], new_lens: list[int]) -> BatchView:
         view = BatchView(self, past_lens, new_lens)
         slots = [self._slot[s] for s in seq_ids]
         view.slots = torch.tensor(slots, device=self.device)
-        # A batch occupying slots 0..B-1 in order can be read as a view, with no copy.
         view.slot_range = slots == list(range(len(slots)))
         view.dst_slot = view.slots[view.src_row]
         view.dst_pos = view.past_lens[view.src_row] + view.src_col
@@ -139,17 +130,12 @@ class ContiguousKVCache:
         }
 
 
-# --------------------------------------------------------------------------
-# Paged allocation
-# --------------------------------------------------------------------------
-
-
 class BlockAllocator:
     """Free list plus reference counts over `num_blocks` physical blocks."""
 
     def __init__(self, num_blocks: int):
         self.num_blocks = num_blocks
-        self._free = list(range(num_blocks - 1, -1, -1))  # stack; block 0 is handed out first
+        self._free = list(range(num_blocks - 1, -1, -1))
         self.refcount = [0] * num_blocks
 
     @property
@@ -177,7 +163,7 @@ class BlockAllocator:
 @dataclass
 class PrefixEntry:
     tokens: tuple[int, ...]
-    blocks: list[int]  # cover tokens [0, len(tokens)); the last one may be partly filled
+    blocks: list[int]
 
 
 def prefix_key(tokens) -> bytes:
@@ -200,15 +186,14 @@ class PagedKVCache:
         self.block_size = block_size
         self.bytes_per_token = cfg.kv_bytes_per_token(self.k.element_size())
         self.allocator = BlockAllocator(num_blocks)
-        self.tables: dict[int, list[int]] = {}  # seq_id -> physical blocks
+        self.tables: dict[int, list[int]] = {}
         self._len: dict[int, int] = {}
-        self.prefixes: OrderedDict[bytes, PrefixEntry] = OrderedDict()  # least recently used first
+        self.prefixes: OrderedDict[bytes, PrefixEntry] = OrderedDict()
         self.counters = {"prefix_hits": 0, "prefix_misses": 0, "prefix_evictions": 0, "cow_copies": 0}
 
     def _blocks_for(self, n_tokens: int) -> int:
         return -(-n_tokens // self.block_size)
 
-    # -- allocation ----------------------------------------------------------
     def _alloc(self) -> int:
         """Take a free block, evicting least-recently-used prefixes if the pool is dry."""
         while self.allocator.num_free == 0 and self.prefixes:
@@ -218,7 +203,7 @@ class PagedKVCache:
     def _evict_lru_prefix(self) -> None:
         _, entry = self.prefixes.popitem(last=False)
         for block in entry.blocks:
-            self.allocator.decref(block)  # frees it unless a running sequence still shares it
+            self.allocator.decref(block)
         self.counters["prefix_evictions"] += 1
 
     def _reclaimable(self, keep: PrefixEntry | None) -> int:
@@ -226,7 +211,6 @@ class PagedKVCache:
         holders = Counter(b for e in self.prefixes.values() if e is not keep for b in e.blocks)
         return sum(1 for block, n in holders.items() if self.allocator.refcount[block] == n)
 
-    # -- lifecycle -----------------------------------------------------------
     @property
     def max_seq_tokens(self) -> int:
         return self.allocator.num_blocks * self.block_size
@@ -242,18 +226,12 @@ class PagedKVCache:
             key = prefix_key(tokens[:prefix_len])
             entry = self.prefixes.get(key)
             if entry is not None and entry.tokens != tuple(tokens[:prefix_len]):
-                entry = None  # hash collision
+                entry = None
             if entry is not None:
-                # Always leave the last token to compute: its output is the first prediction.
                 n_cached = min(prefix_len, len(tokens) - 1)
 
         shared = entry.blocks[: self._blocks_for(n_cached)] if entry else []
-        # Fully shared blocks cost nothing; a shared partial tail block will be copied on write.
         need = self._blocks_for(len(tokens)) - n_cached // self.block_size
-        # With nothing running, admit unconditionally: the request fits the pool
-        # (checked at submit) and `reserve` evicts prefixes as needed. Otherwise
-        # keep one growth block per running sequence so decode does not
-        # immediately preempt what was just admitted.
         if self.tables:
             headroom = len(self.tables) + 1
             if need + headroom > self.allocator.num_free + self._reclaimable(keep=entry):
@@ -277,7 +255,6 @@ class PagedKVCache:
         """
         table = self.tables[seq_id]
         bs = self.block_size
-        # Copy-on-write: a block someone else also references must not be written in place.
         for i in range(past_len // bs, min(len(table), self._blocks_for(new_total))):
             old = table[i]
             if self.allocator.refcount[old] > 1:
@@ -304,18 +281,15 @@ class PagedKVCache:
             return
         blocks = self.tables[seq_id][: self._blocks_for(len(prefix_tokens))]
         for block in blocks:
-            self.allocator.incref(block)  # the cache's own reference
+            self.allocator.incref(block)
         self.prefixes[key] = PrefixEntry(tuple(prefix_tokens), list(blocks))
 
-    # -- model-facing ---------------------------------------------------------
     def view(self, seq_ids: list[int], past_lens: list[int], new_lens: list[int]) -> BatchView:
         view = BatchView(self, past_lens, new_lens)
         bs = self.block_size
         tables = [self.tables[s] for s in seq_ids]
-        # Block table for reading the past, padded with block 0 (masked out by past_lens).
         n_read = self._blocks_for(view.P)
         view.block_table = torch.tensor([(t[:n_read] + [0] * n_read)[:n_read] for t in tables], device=self.device)
-        # Physical destination of every new token.
         dst_block, dst_off = [], []
         for table, past, n in zip(tables, past_lens, new_lens):
             for pos in range(past, past + n):
@@ -326,9 +300,6 @@ class PagedKVCache:
         return view
 
     def _read(self, layer, view):
-        # A real paged-attention kernel indexes blocks inside the attention op.
-        # In plain PyTorch the equivalent is a gather through the block table:
-        # (B, n_blocks) -> (B, n_blocks, H, block_size, D) -> (B, H, P, D).
         def gather(pool):
             x = pool[layer][view.block_table]
             B, nb, H, bs, D = x.shape

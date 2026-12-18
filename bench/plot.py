@@ -16,7 +16,6 @@ import matplotlib.pyplot as plt
 
 OUT = Path(__file__).parent / "results"
 
-# One colour per system, the same in every chart.
 INK, MUTED, GRID = "#191919", "#666666", "#e6e6e6"
 COLORS = {"static": "#f47230", "continuous": "#00b894", "paged": "#257de0", "baseline": "#f47230", "kv": "#257de0"}
 LABELS = {"static": "Static batching", "continuous": "Continuous, contiguous cache", "paged": "Continuous, paged cache"}
@@ -90,7 +89,7 @@ def plot_latency(r, device):
             p95 = [row[f"{metric}_p95_ms"] / 1000 for row in rows]
             ax.plot(r["rates"], p50, marker="o", color=COLORS[system], label=f"{LABELS[system]}, median")
             ax.plot(r["rates"], p95, marker="o", color=COLORS[system], linestyle=(0, (2, 2)), label=f"{LABELS[system]}, p95")
-            close = p95[-1] - p50[-1] < 0.06 * top  # nudge apart labels that would overlap
+            close = p95[-1] - p50[-1] < 0.06 * top
             end_label(ax, r["rates"][-1], p50[-1], f"{p50[-1]:.2f} s", dy=-5 if close else 0)
             end_label(ax, r["rates"][-1], p95[-1], f"{p95[-1]:.2f} s", dy=6 if close else 0)
         ax.set_title(f"{title} (batch {r['batch']})")

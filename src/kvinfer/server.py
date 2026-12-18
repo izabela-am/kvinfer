@@ -74,7 +74,7 @@ class EngineWorker(threading.Thread):
 
 class GenerateRequest(BaseModel):
     prompt: str = Field(min_length=1)
-    system_prompt: str | None = None  # shared prefix; its KV blocks are reused across requests
+    system_prompt: str | None = None
     max_new_tokens: int = Field(64, ge=1, le=1024)
     stream: bool = True
 
@@ -131,7 +131,7 @@ def create_app(
     @app.get("/stats")
     async def stats():
         engine: Engine = state["engine"]
-        snapshot = lambda: {  # noqa: E731
+        snapshot = lambda: {
             "running": len(engine.running),
             "waiting": len(engine.waiting),
             "steps": engine.steps,
@@ -148,14 +148,13 @@ def create_app(
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
 
-        # These run on the engine thread; hand results to the event loop.
         def on_token(seq, token):
             loop.call_soon_threadsafe(events.put_nowait, token)
 
         def on_finish(seq):
             loop.call_soon_threadsafe(events.put_nowait, None)
 
-        submit = lambda: engine.submit(  # noqa: E731
+        submit = lambda: engine.submit(
             prompt_ids, req.max_new_tokens, prefix_len=len(system_ids), on_token=on_token, on_finish=on_finish
         )
         try:
@@ -170,7 +169,7 @@ def create_app(
                 ids.append(token)
                 text = tok.decode(ids)
                 if text.endswith("�"):
-                    continue  # mid-character; wait for the rest of its bytes
+                    continue
                 yield text[sent:], token
                 sent = len(text)
 
@@ -185,7 +184,7 @@ def create_app(
                 yield _sse({"done": True, **_summary(seq)})
                 yield _sse("[DONE]")
             finally:
-                if not seq.finished:  # client went away: stop spending compute on it
+                if not seq.finished:
                     worker.call(lambda: engine.cancel(seq))
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
