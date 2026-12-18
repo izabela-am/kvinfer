@@ -1,11 +1,12 @@
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
 
 from kvinfer.decode import generate_no_cache
-from kvinfer.server import MAX_BODY_BYTES, MAX_PROMPT_CHARS, create_app
+from kvinfer.server import MAX_BODY_BYTES, MAX_PROMPT_CHARS, EngineWorker, create_app
 
 transformers = pytest.importorskip("transformers")
 
@@ -85,3 +86,23 @@ def test_rejects_oversized_strings_and_bodies(served):
     body = b'{"prompt": "' + b"a" * MAX_BODY_BYTES + b'"}'
     r = client.post("/generate", content=body, headers={"content-type": "application/json"})
     assert r.status_code == 413
+
+
+def test_worker_survives_a_cancelled_call():
+    class Idle:
+        has_work = False
+
+    worker = EngineWorker(Idle())
+    worker.start()
+    try:
+        release = threading.Event()
+        blocker = worker.call(release.wait)
+        ran = []
+        cancelled = worker.call(lambda: ran.append(1))
+        assert cancelled.cancel()
+        release.set()
+        assert blocker.result(timeout=5)
+        assert worker.call(lambda: "alive").result(timeout=5) == "alive"
+        assert ran == [] and worker.is_alive()
+    finally:
+        worker.stop()

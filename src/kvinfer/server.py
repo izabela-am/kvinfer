@@ -52,7 +52,11 @@ class EngineWorker(threading.Thread):
 
     def run(self) -> None:
         while not self._stopping:
-            self._drain(block=not self.engine.has_work)
+            try:
+                self._drain(block=not self.engine.has_work)
+            except Exception:
+                log.exception("inbox item failed")
+                continue
             if self._stopping or not self.engine.has_work:
                 continue
             try:
@@ -69,10 +73,14 @@ class EngineWorker(threading.Thread):
             except queue.Empty:
                 return
             block = False
+            if not fut.set_running_or_notify_cancel():
+                continue
             try:
-                fut.set_result(fn())
+                result = fn()
             except Exception as exc:
                 fut.set_exception(exc)
+            else:
+                fut.set_result(result)
 
 
 class GenerateRequest(BaseModel):
