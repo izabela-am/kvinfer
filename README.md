@@ -206,8 +206,9 @@ data: [DONE]
 
 One worker thread owns the engine. HTTP handlers post closures to its inbox,
 and token callbacks return to the event loop through `call_soon_threadsafe`.
-When a client disconnects mid-stream, the server cancels its sequence and frees
-its blocks.
+When a client disconnects, the server cancels its sequence and frees its
+blocks. A streaming response notices at the next token, and a non-streaming
+request polls the connection every 250 ms while it waits.
 
 The server bounds the work a request can cause before the engine sees it. It
 rejects a body over 512 KiB with 413 and a `prompt` or `system_prompt` over

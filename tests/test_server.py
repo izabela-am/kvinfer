@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 import time
@@ -162,3 +163,33 @@ def test_per_client_cap_returns_429(tiny):
             assert [h.result(timeout=5).status_code for h in held] == [200, 200]
         del engine.step
         assert client.post("/generate", json={**body, "max_new_tokens": 2}).status_code == 200
+
+
+def test_non_streaming_disconnect_cancels_the_sequence(stalled):
+    client, engine, worker = stalled
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/generate",
+        "raw_path": b"/generate",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"localhost"), (b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+    body = json.dumps({"prompt": "hello", "stream": False}).encode()
+    inbound = [{"type": "http.request", "body": body, "more_body": False}]
+    sent = []
+
+    async def receive():
+        return inbound.pop(0) if inbound else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(asyncio.wait_for(client.app(scope, receive, send), timeout=5))
+    assert sent[0]["status"] == 499
+    wait_for(lambda: worker.call(lambda: not engine.has_work).result(timeout=5))

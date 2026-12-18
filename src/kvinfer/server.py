@@ -19,7 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .engine import Engine, QueueFull, Sequence
@@ -30,6 +30,7 @@ log = logging.getLogger("kvinfer")
 
 MAX_PROMPT_CHARS = 32_768
 MAX_BODY_BYTES = 512 * 1024
+DISCONNECT_POLL_S = 0.25
 
 
 class EngineWorker(threading.Thread):
@@ -221,9 +222,20 @@ def create_app(
                 yield text[sent:], token
                 sent = len(text)
 
+        async def collect():
+            return "".join([delta async for delta, _ in text_deltas()])
+
         if not req.stream:
-            text = "".join([delta async for delta, _ in text_deltas()])
-            return {"text": text, **_summary(seq)}
+            pending = asyncio.ensure_future(collect())
+            try:
+                while not (await asyncio.wait({pending}, timeout=DISCONNECT_POLL_S))[0]:
+                    if await request.is_disconnected():
+                        return Response(status_code=499)
+                return {"text": pending.result(), **_summary(seq)}
+            finally:
+                pending.cancel()
+                if not seq.finished:
+                    worker.call(lambda: engine.cancel(seq))
 
         async def stream():
             try:
