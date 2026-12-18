@@ -14,7 +14,7 @@ import logging
 import os
 import queue
 import threading
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
@@ -26,6 +26,9 @@ from .kv_cache import PagedKVCache
 from .model import GPT2, pick_device
 
 log = logging.getLogger("kvinfer")
+
+MAX_PROMPT_CHARS = 32_768
+MAX_BODY_BYTES = 512 * 1024
 
 
 class EngineWorker(threading.Thread):
@@ -73,8 +76,8 @@ class EngineWorker(threading.Thread):
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(min_length=1)
-    system_prompt: str | None = None
+    prompt: str = Field(min_length=1, max_length=MAX_PROMPT_CHARS)
+    system_prompt: str | None = Field(None, max_length=MAX_PROMPT_CHARS)
     max_new_tokens: int = Field(64, ge=1, le=1024)
     stream: bool = True
 
@@ -118,11 +121,13 @@ def create_app(
         state["engine"] = Engine(m, kv, max_batch=max_batch, prefill_chunk=prefill_chunk)
         state["worker"] = EngineWorker(state["engine"])
         state["worker"].start()
+        state["tokenize"] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize")
         log.info("serving on %s: %d blocks x %d tokens, max_batch=%d", m.device, num_blocks, block_size, max_batch)
         yield
+        state["tokenize"].shutdown()
         state["worker"].stop()
 
-    app = FastAPI(title="kvinfer", lifespan=lifespan)
+    app = FastAPI(title="kvinfer", lifespan=lifespan, max_body_size=MAX_BODY_BYTES)
 
     @app.get("/health")
     async def health():
@@ -142,10 +147,13 @@ def create_app(
     @app.post("/generate")
     async def generate(req: GenerateRequest):
         tok, engine, worker = state["tok"], state["engine"], state["worker"]
-        system_ids = tok(req.system_prompt)["input_ids"] if req.system_prompt else []
-        prompt_ids = system_ids + tok(req.prompt)["input_ids"]
-
         loop = asyncio.get_running_loop()
+
+        def encode():
+            system_ids = tok(req.system_prompt)["input_ids"] if req.system_prompt else []
+            return system_ids, system_ids + tok(req.prompt)["input_ids"]
+
+        system_ids, prompt_ids = await loop.run_in_executor(state["tokenize"], encode)
         events: asyncio.Queue = asyncio.Queue()
 
         def on_token(seq, token):

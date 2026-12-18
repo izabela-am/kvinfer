@@ -209,6 +209,11 @@ and token callbacks return to the event loop through `call_soon_threadsafe`.
 When a client disconnects mid-stream, the server cancels its sequence and frees
 its blocks.
 
+The server bounds the work a request can cause before the engine sees it. It
+rejects a body over 512 KiB with 413 and a `prompt` or `system_prompt` over
+32,768 characters with 422, and it tokenizes on a separate thread so that a
+long prompt cannot stall other clients' streams.
+
 The server accepts `--device`, `--num-blocks`, `--block-size`, `--max-batch`,
 `--prefill-chunk`, `--host`, and `--port`.
 

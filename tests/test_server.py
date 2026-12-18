@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from kvinfer.decode import generate_no_cache
-from kvinfer.server import create_app
+from kvinfer.server import MAX_BODY_BYTES, MAX_PROMPT_CHARS, create_app
 
 transformers = pytest.importorskip("transformers")
 
@@ -75,3 +75,13 @@ def test_rejects_oversized_prompt(served):
     r = client.post("/generate", json={"prompt": "word " * 2000})
     assert r.status_code == 413
     assert client.post("/generate", json={"prompt": ""}).status_code == 422
+
+
+def test_rejects_oversized_strings_and_bodies(served):
+    client, _, _ = served
+    too_long = "a" * (MAX_PROMPT_CHARS + 1)
+    assert client.post("/generate", json={"prompt": too_long}).status_code == 422
+    assert client.post("/generate", json={"prompt": "hi", "system_prompt": too_long}).status_code == 422
+    body = b'{"prompt": "' + b"a" * MAX_BODY_BYTES + b'"}'
+    r = client.post("/generate", content=body, headers={"content-type": "application/json"})
+    assert r.status_code == 413
