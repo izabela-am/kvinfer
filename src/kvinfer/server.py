@@ -14,14 +14,15 @@ import logging
 import os
 import queue
 import threading
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .engine import Engine, Sequence
+from .engine import Engine, QueueFull, Sequence
 from .kv_cache import PagedKVCache
 from .model import GPT2, pick_device
 
@@ -116,8 +117,15 @@ def create_app(
     block_size: int = 16,
     max_batch: int = 16,
     prefill_chunk: int | None = 128,
+    max_queue: int | None = 64,
+    max_per_client: int | None = 8,
 ) -> FastAPI:
+    """
+    max_queue:      most requests waiting for a batch slot; further ones get 429.
+    max_per_client: most unfinished requests per client address; further ones get 429.
+    """
     state: dict = {}
+    active: Counter[str] = Counter()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -126,8 +134,9 @@ def create_app(
         m = model or GPT2.from_pretrained("gpt2", device=pick_device(device))
         state["tok"] = tokenizer or GPT2TokenizerFast.from_pretrained("gpt2")
         kv = PagedKVCache(m.cfg, num_blocks=num_blocks, block_size=block_size, device=m.device)
-        state["engine"] = Engine(m, kv, max_batch=max_batch, prefill_chunk=prefill_chunk)
+        state["engine"] = Engine(m, kv, max_batch=max_batch, prefill_chunk=prefill_chunk, max_waiting=max_queue)
         state["worker"] = EngineWorker(state["engine"])
+        app.state.engine, app.state.worker = state["engine"], state["worker"]
         state["worker"].start()
         state["tokenize"] = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tokenize")
         log.info("serving on %s: %d blocks x %d tokens, max_batch=%d", m.device, num_blocks, block_size, max_batch)
@@ -153,30 +162,53 @@ def create_app(
         return await asyncio.wrap_future(state["worker"].call(snapshot))
 
     @app.post("/generate")
-    async def generate(req: GenerateRequest):
+    async def generate(req: GenerateRequest, request: Request):
         tok, engine, worker = state["tok"], state["engine"], state["worker"]
         loop = asyncio.get_running_loop()
+
+        client = request.client.host if request.client else ""
+        if max_per_client and active[client] >= max_per_client:
+            raise HTTPException(429, f"client already has {max_per_client} requests in flight", {"Retry-After": "1"})
+        active[client] += 1
+        released = False
+
+        def release():
+            nonlocal released
+            if not released:
+                released = True
+                active[client] -= 1
+                if not active[client]:
+                    del active[client]
 
         def encode():
             system_ids = tok(req.system_prompt)["input_ids"] if req.system_prompt else []
             return system_ids, system_ids + tok(req.prompt)["input_ids"]
 
-        system_ids, prompt_ids = await loop.run_in_executor(state["tokenize"], encode)
         events: asyncio.Queue = asyncio.Queue()
 
         def on_token(seq, token):
             loop.call_soon_threadsafe(events.put_nowait, token)
 
-        def on_finish(seq):
-            loop.call_soon_threadsafe(events.put_nowait, None)
+        def finished():
+            release()
+            events.put_nowait(None)
 
-        submit = lambda: engine.submit(
-            prompt_ids, req.max_new_tokens, prefix_len=len(system_ids), on_token=on_token, on_finish=on_finish
-        )
+        def on_finish(seq):
+            loop.call_soon_threadsafe(finished)
+
         try:
+            system_ids, prompt_ids = await loop.run_in_executor(state["tokenize"], encode)
+            submit = lambda: engine.submit(
+                prompt_ids, req.max_new_tokens, prefix_len=len(system_ids), on_token=on_token, on_finish=on_finish
+            )
             seq: Sequence = await asyncio.wrap_future(worker.call(submit))
-        except ValueError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except BaseException as exc:
+            release()
+            if isinstance(exc, QueueFull):
+                raise HTTPException(429, str(exc), {"Retry-After": "1"}) from exc
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise
 
         async def text_deltas():
             """Yield (text, token_id) as tokens arrive, never splitting a UTF-8 character."""
@@ -220,6 +252,8 @@ def main() -> None:
     p.add_argument("--block-size", type=int, default=16, help="tokens per KV block")
     p.add_argument("--max-batch", type=int, default=16)
     p.add_argument("--prefill-chunk", type=int, default=128, help="prompt tokens per sequence per step; 0 = unchunked")
+    p.add_argument("--max-queue", type=int, default=64, help="requests waiting for a batch slot; 0 = unbounded")
+    p.add_argument("--max-per-client", type=int, default=8, help="unfinished requests per client address; 0 = unbounded")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     app = create_app(
@@ -228,6 +262,8 @@ def main() -> None:
         block_size=a.block_size,
         max_batch=a.max_batch,
         prefill_chunk=a.prefill_chunk or None,
+        max_queue=a.max_queue or None,
+        max_per_client=a.max_per_client or None,
     )
     uvicorn.run(app, host=a.host, port=a.port)
 

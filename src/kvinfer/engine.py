@@ -21,6 +21,10 @@ from .kv_cache import OutOfBlocks
 from .model import GPT2
 
 
+class QueueFull(RuntimeError):
+    pass
+
+
 @dataclass(eq=False)
 class Sequence:
     id: int
@@ -50,10 +54,19 @@ class Sequence:
 
 
 class Engine:
-    def __init__(self, model: GPT2, kv, max_batch: int = 8, prefill_chunk: int | None = None):
+    def __init__(
+        self,
+        model: GPT2,
+        kv,
+        max_batch: int = 8,
+        prefill_chunk: int | None = None,
+        max_waiting: int | None = None,
+    ):
         """
         kv:            ContiguousKVCache or PagedKVCache.
         max_batch:     most sequences in one forward pass.
+        max_waiting:   most requests queued for admission; `submit` raises
+                       QueueFull beyond it. None leaves the queue unbounded.
         prefill_chunk: most prompt tokens one sequence may prefill per step. None
                        prefills a prompt in one pass; a small value keeps a long
                        prompt from stalling everyone else's next token.
@@ -62,6 +75,7 @@ class Engine:
         self.kv = kv
         self.max_batch = max_batch
         self.prefill_chunk = prefill_chunk
+        self.max_waiting = max_waiting
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []
         self._next_id = 0
@@ -85,6 +99,8 @@ class Engine:
             raise ValueError("max_new_tokens must be at least 1")
         if len(prompt) + max_new_tokens - 1 > self.kv.max_seq_tokens:
             raise ValueError("request can never fit in the KV cache")
+        if self.max_waiting is not None and len(self.waiting) >= self.max_waiting:
+            raise QueueFull(f"{len(self.waiting)} requests are already waiting")
         seq = Sequence(
             id=self._next_id,
             tokens=list(prompt),

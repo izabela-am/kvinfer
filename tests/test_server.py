@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -23,6 +24,32 @@ def served():
     app = create_app(model, tok, num_blocks=256, block_size=16, max_batch=4, prefill_chunk=8)
     with TestClient(app) as client:
         yield client, model, tok
+
+
+class CharTokenizer:
+    def __call__(self, text):
+        return {"input_ids": [ord(c) % 100 for c in text]}
+
+    def decode(self, ids):
+        return "".join(chr(97 + i % 26) for i in ids)
+
+
+@pytest.fixture
+def stalled(tiny):
+    """A tiny-model server whose engine never steps, so every request stays queued."""
+    app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, max_batch=2, max_queue=2, max_per_client=3)
+    with TestClient(app) as client:
+        engine, worker = app.state.engine, app.state.worker
+        worker.call(lambda: setattr(engine, "step", lambda: time.sleep(0.005))).result(timeout=5)
+        yield client, engine, worker
+        worker.call(lambda: [engine.cancel(s) for s in [*engine.running, *engine.waiting]]).result(timeout=5)
+
+
+def wait_for(condition, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
 
 
 def sse_events(response):
@@ -106,3 +133,32 @@ def test_worker_survives_a_cancelled_call():
         assert ran == [] and worker.is_alive()
     finally:
         worker.stop()
+
+
+def test_full_queue_returns_429(stalled):
+    client, engine, worker = stalled
+    queued = [worker.call(lambda: engine.submit([1, 2, 3], 4)).result(timeout=5) for _ in range(2)]
+    r = client.post("/generate", json={"prompt": "hello", "stream": False})
+    assert r.status_code == 429 and r.headers["retry-after"] == "1"
+    worker.call(lambda: engine.cancel(queued[0])).result(timeout=5)
+    with ThreadPoolExecutor(1) as pool:
+        accepted = pool.submit(client.post, "/generate", json={"prompt": "hello", "stream": False})
+        wait_for(lambda: worker.call(lambda: len(engine.waiting)).result(timeout=5) == 2)
+        worker.call(lambda: [engine.cancel(s) for s in list(engine.waiting)]).result(timeout=5)
+        assert accepted.result(timeout=5).json()["finish_reason"] == "cancelled"
+
+
+def test_per_client_cap_returns_429(tiny):
+    app = create_app(tiny, CharTokenizer(), num_blocks=64, block_size=4, max_queue=8, max_per_client=2)
+    with TestClient(app) as client:
+        engine, worker = app.state.engine, app.state.worker
+        worker.call(lambda: setattr(engine, "step", lambda: time.sleep(0.005))).result(timeout=5)
+        body = {"prompt": "hello", "stream": False}
+        with ThreadPoolExecutor(2) as pool:
+            held = [pool.submit(client.post, "/generate", json=body) for _ in range(2)]
+            wait_for(lambda: worker.call(lambda: len(engine.waiting)).result(timeout=5) == 2)
+            assert client.post("/generate", json=body).status_code == 429
+            worker.call(lambda: [engine.cancel(s) for s in list(engine.waiting)]).result(timeout=5)
+            assert [h.result(timeout=5).status_code for h in held] == [200, 200]
+        del engine.step
+        assert client.post("/generate", json={**body, "max_new_tokens": 2}).status_code == 200

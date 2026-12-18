@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from kvinfer.decode import generate_no_cache
-from kvinfer.engine import Engine
+from kvinfer.engine import Engine, QueueFull
 from kvinfer.kv_cache import BlockAllocator, ContiguousKVCache, OutOfBlocks, PagedKVCache
 
 LIMITS = [20, 3, 11, 1, 7, 15]
@@ -109,6 +109,18 @@ def test_submit_rejects_impossible_requests(tiny):
         engine.submit([1] * 200, 5)
     with pytest.raises(ValueError):
         engine.submit([1] * 10, 20)
+
+
+def test_submit_rejects_when_queue_is_full(tiny, prompts):
+    kv = PagedKVCache(tiny.cfg, num_blocks=64, block_size=4)
+    engine = Engine(tiny, kv, max_batch=1, max_waiting=2)
+    first, second = engine.submit(prompts[0], 4), engine.submit(prompts[1], 4)
+    with pytest.raises(QueueFull):
+        engine.submit(prompts[2], 4)
+    engine.step()
+    third = engine.submit(prompts[2], 4)
+    engine.run()
+    assert [s.finish_reason for s in (first, second, third)] == ["length"] * 3
 
 
 def test_stops_on_eos(tiny, prompts):

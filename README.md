@@ -214,8 +214,12 @@ rejects a body over 512 KiB with 413 and a `prompt` or `system_prompt` over
 32,768 characters with 422, and it tokenizes on a separate thread so that a
 long prompt cannot stall other clients' streams.
 
+Admission is bounded too. The server answers 429 with `Retry-After` once 64
+requests are waiting for a batch slot (`--max-queue`), or when one client
+address already has 8 unfinished requests (`--max-per-client`).
+
 The server accepts `--device`, `--num-blocks`, `--block-size`, `--max-batch`,
-`--prefill-chunk`, `--host`, and `--port`.
+`--prefill-chunk`, `--max-queue`, `--max-per-client`, `--host`, and `--port`.
 
 ## Limits
 
